@@ -14,6 +14,7 @@ type RoutingPolicy struct {
 	Protocol        string    // "tcp", "udp", or "any"
 	PortRange       PortRange // Port range for the policy
 	Priority        int       // Higher priority policies are evaluated first
+	ExitNode        bool      // Default route only: more specific AllowedIPs win
 }
 
 // PortRange represents a range of ports
@@ -81,6 +82,7 @@ func (r *RoutingEngine) FindPeerForDestination(dstIP net.IP, dstPort int, protoc
 	bestPeer := -1
 	bestPriority := -1
 	bestSpecificity := -1
+	bestIsExitNode := false
 
 	for cidr, peerIndices := range r.routeTable {
 		prefix, err := netip.ParsePrefix(cidr)
@@ -120,26 +122,58 @@ func (r *RoutingEngine) FindPeerForDestination(dstIP net.IP, dstPort int, protoc
 						bestPeer = peerIdx
 						bestPriority = policy.Priority
 						bestSpecificity = specificity
+						bestIsExitNode = policy.ExitNode
 					}
 				}
 			}
 		}
 	}
 
+	if bestPeer >= 0 && !bestIsExitNode {
+		return &r.peers[bestPeer], bestPeer
+	}
+
+	// If no routing policy matched, fall back to AllowedIPs. The longest prefix
+	// wins; on a tie the last peer does, matching WireGuard's own table.
+	for peerIdx := range r.peers {
+		for _, prefix := range r.allowedIPs[peerIdx] {
+			if prefix.Contains(addr) && prefix.Bits() >= bestSpecificity && !(bestIsExitNode && prefix.Bits() == 0) {
+				bestPeer = peerIdx
+				bestSpecificity = prefix.Bits()
+			}
+		}
+	}
 	if bestPeer >= 0 {
 		return &r.peers[bestPeer], bestPeer
 	}
 
-	// If no routing policy matched, fall back to AllowedIPs
-	for peerIdx, prefixes := range r.allowedIPs {
-		for _, prefix := range prefixes {
-			if prefix.Contains(addr) {
-				return &r.peers[peerIdx], peerIdx
+	return nil, -1
+}
+
+// unrestricted reports whether the policy covers every protocol and port.
+func (p RoutingPolicy) unrestricted() bool {
+	return p.Protocol == "any" && p.PortRange.Start <= 1 && p.PortRange.End >= 65535
+}
+
+// IsFullTunnel reports whether the configuration claims the default route of
+// either address family. Traffic that such a tunnel cannot carry must fail
+// rather than leave through the host network. /1 covers the common
+// "0.0.0.0/1, 128.0.0.0/1" spelling.
+func (r *RoutingEngine) IsFullTunnel() bool {
+	for peerIdx, peer := range r.peers {
+		for _, prefix := range r.allowedIPs[peerIdx] {
+			if prefix.Bits() <= 1 {
+				return true
+			}
+		}
+		for _, policy := range peer.RoutingPolicies {
+			prefix, err := netip.ParsePrefix(policy.DestinationCIDR)
+			if err == nil && prefix.Bits() <= 1 && policy.unrestricted() {
+				return true
 			}
 		}
 	}
-
-	return nil, -1
+	return false
 }
 
 // ParsePortRange parses a port range string like "80", "8080-9000", or "any"

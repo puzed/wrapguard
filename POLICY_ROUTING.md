@@ -114,7 +114,11 @@ Route = 0.0.0.0/0:tcp:1935        # RTMP streaming
 2. It searches through all configured routing policies to find the best match
 3. Traffic is routed through the WireGuard peer with the matching policy
 4. If no policy matches, it falls back to checking AllowedIPs
-5. If still no match, the default peer (first one with `0.0.0.0/0`) is used
+5. If still no match, the host network is used, unless the config claims a default route, in which case the connection fails
+
+Each peer with `Route` directives gets its own WireGuard device so that ports of one network can go to different peers. `ListenPort` applies to the device shared by peers without routes, or else to the first peer.
+
+`--exit-node` is only a default: other peers' more specific `AllowedIPs` still win. An explicit `Route = 0.0.0.0/0` or `--route` takes precedence over other peers' `AllowedIPs`.
 
 ## Testing Your Configuration
 

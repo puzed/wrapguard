@@ -46,10 +46,10 @@ func ParseConfig(filename string) (*WireGuardConfig, error) {
 	var currentPeer *PeerConfig
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-
-		// Skip empty lines and comments
-		if line == "" || strings.HasPrefix(line, "#") {
+		// Like wg-quick, '#' starts a comment anywhere on the line.
+		line, _, _ := strings.Cut(scanner.Text(), "#")
+		line = strings.TrimSpace(line)
+		if line == "" {
 			continue
 		}
 
@@ -114,6 +114,10 @@ func parseInterfaceField(iface *InterfaceConfig, key, value string) error {
 		}
 		iface.PrivateKey = hexKey
 	case "address":
+		// Address may be a list and may be repeated.
+		if iface.Address != "" {
+			value = iface.Address + ", " + value
+		}
 		iface.Address = value
 	case "dns":
 		// Parse comma-separated DNS servers
@@ -157,11 +161,13 @@ func parsePeerField(peer *PeerConfig, key, value string) error {
 		peer.Endpoint = resolvedEndpoint
 	case "allowedips":
 		// Parse comma-separated allowed IPs
-		ips := strings.Split(value, ",")
-		for i, ip := range ips {
-			ips[i] = strings.TrimSpace(ip)
+		for _, ip := range strings.Split(value, ",") {
+			ip = strings.TrimSpace(ip)
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				ip = netip.PrefixFrom(addr, addr.BitLen()).String()
+			}
+			peer.AllowedIPs = append(peer.AllowedIPs, ip)
 		}
-		peer.AllowedIPs = ips
 	case "persistentkeepalive":
 		keepalive, err := strconv.Atoi(value)
 		if err != nil {
@@ -191,7 +197,7 @@ func validateConfig(config *WireGuardConfig) error {
 	}
 
 	// Validate address format
-	if _, err := netip.ParsePrefix(config.Interface.Address); err != nil {
+	if _, err := config.GetInterfacePrefixes(); err != nil {
 		return fmt.Errorf("invalid interface address format: %w", err)
 	}
 
@@ -223,16 +229,39 @@ func validateConfig(config *WireGuardConfig) error {
 
 // GetInterfaceIP extracts the IP address from the interface address (without CIDR)
 func (c *WireGuardConfig) GetInterfaceIP() (netip.Addr, error) {
-	prefix, err := netip.ParsePrefix(c.Interface.Address)
+	prefix, err := c.GetInterfacePrefix()
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	return prefix.Addr(), nil
 }
 
-// GetInterfacePrefix returns the interface address as a prefix
+// GetInterfacePrefixes returns every interface address. A bare IP is treated
+// as a single-host prefix, as wg-quick does.
+func (c *WireGuardConfig) GetInterfacePrefixes() ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, entry := range strings.Split(c.Interface.Address, ",") {
+		entry = strings.TrimSpace(entry)
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return nil, err
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
+}
+
+// GetInterfacePrefix returns the first interface address as a prefix
 func (c *WireGuardConfig) GetInterfacePrefix() (netip.Prefix, error) {
-	return netip.ParsePrefix(c.Interface.Address)
+	prefixes, err := c.GetInterfacePrefixes()
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return prefixes[0], nil
 }
 
 // base64ToHex converts a base64-encoded WireGuard key to lowercase hex format
@@ -296,12 +325,14 @@ func resolveEndpoint(endpoint string) (string, error) {
 // ApplyCLIRoutes applies routing policies from CLI arguments to the configuration
 func ApplyCLIRoutes(config *WireGuardConfig, exitNode string, routes []string) error {
 	// Handle exit node (shorthand for routing all traffic through a peer)
+	exitNodeRoute := -1
 	if exitNode != "" {
+		exitNodeRoute = 0
 		routes = append([]string{fmt.Sprintf("0.0.0.0/0:%s", exitNode)}, routes...)
 	}
 
 	// Process each route
-	for _, route := range routes {
+	for routeIdx, route := range routes {
 		parts := strings.Split(route, ":")
 		if len(parts) != 2 {
 			return fmt.Errorf("invalid route format '%s', expected CIDR:peerIP", route)
@@ -341,6 +372,7 @@ func ApplyCLIRoutes(config *WireGuardConfig, exitNode string, routes []string) e
 						Protocol:        "any",
 						PortRange:       PortRange{Start: 1, End: 65535},
 						Priority:        priority,
+						ExitNode:        routeIdx == exitNodeRoute,
 					}
 					peer.RoutingPolicies = append(peer.RoutingPolicies, policy)
 					peerFound = true

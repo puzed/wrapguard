@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -76,6 +77,12 @@ func printUsage() {
 }
 
 func main() {
+	maybeRunGuardExec()
+	os.Exit(run())
+}
+
+// run holds the whole program so that deferred cleanup happens before exiting.
+func run() int {
 	var configPath string
 	var showHelp bool
 	var showVersion bool
@@ -105,29 +112,29 @@ func main() {
 	flag.Parse()
 
 	if internalSelfTestProbe != "" {
-		os.Exit(runInternalSelfTestProbe(internalSelfTestProbe))
+		return runInternalSelfTestProbe(internalSelfTestProbe)
 	}
 
 	if showVersion {
 		fmt.Printf("wrapguard version %s\n", version)
-		os.Exit(0)
+		return 0
 	}
 
 	if showHelp {
 		printUsage()
-		os.Exit(0)
+		return 0
 	}
 
 	if configPath == "" && !doctorMode {
 		printUsage()
-		os.Exit(1)
+		return 1
 	}
 
 	// Parse log level
 	logLevel, err := ParseLogLevel(logLevelStr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n\033[31m✗ Error:\033[0m Invalid log level: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// Setup logger output
@@ -136,7 +143,7 @@ func main() {
 		file, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\n\033[31m✗ Error:\033[0m Failed to open log file: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
 		defer file.Close()
 		logOutput = file
@@ -151,32 +158,32 @@ func main() {
 		execPath, err := os.Executable()
 		if err != nil {
 			logger.Errorf("Failed to get executable path: %v", err)
-			os.Exit(1)
+			return 1
 		}
 
 		target := ""
 		if len(args) > 0 {
 			target = args[0]
 		}
-		os.Exit(runDoctor(execPath, target, os.Stdout))
+		return runDoctor(execPath, target, os.Stdout)
 	}
 
 	if len(args) == 0 && !selfTestMode {
 		fmt.Fprintf(os.Stderr, "\n\033[31m✗ Error:\033[0m No command specified\n")
 		printUsage()
-		os.Exit(1)
+		return 1
 	}
 
 	execPath, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n\033[31m✗ Error:\033[0m Failed to get executable path: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	libPath, injectCfg, err := resolveInjectedLibraryPath(execPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n\033[31m✗ Error:\033[0m Failed to resolve injection library: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	var launchDetails *launchTargetDetails
@@ -184,7 +191,7 @@ func main() {
 		launchDetails, err = validateLaunchTargetWithLibrary(args[0], libPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\n\033[31m✗ Error:\033[0m Launch target is not supported on this platform: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -192,14 +199,14 @@ func main() {
 	config, err := ParseConfig(configPath)
 	if err != nil {
 		logger.Errorf("Failed to parse WireGuard config: %v", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// Apply CLI routing options
 	if exitNode != "" || len(routes) > 0 {
 		if err := ApplyCLIRoutes(config, exitNode, routes); err != nil {
 			logger.Errorf("Failed to apply routing options: %v", err)
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -207,7 +214,7 @@ func main() {
 	ipcServer, err := NewIPCServer()
 	if err != nil {
 		logger.Errorf("Failed to start IPC server: %v", err)
-		os.Exit(1)
+		return 1
 	}
 	defer ipcServer.Close()
 
@@ -222,7 +229,7 @@ func main() {
 	tunnel, err := NewTunnel(ctx, config)
 	if err != nil {
 		logger.Errorf("Failed to create tunnel: %v", err)
-		os.Exit(1)
+		return 1
 	}
 	defer tunnel.Close()
 	logger.Infof("WireGuard tunnel created successfully")
@@ -232,7 +239,7 @@ func main() {
 	socksServer, err := NewSOCKS5Server(tunnel)
 	if err != nil {
 		logger.Errorf("Failed to start SOCKS5 server: %v", err)
-		os.Exit(1)
+		return 1
 	}
 	defer socksServer.Close()
 	logger.Infof("SOCKS5 server started on port %d", socksServer.Port())
@@ -256,7 +263,7 @@ func main() {
 	logger.Infof("Injection library: %s", libPath)
 
 	if selfTestMode {
-		os.Exit(runSelfTest(ctx, ipcServer, socksServer, execPath, libPath, injectCfg, logLevel == LogLevelDebug))
+		return runSelfTest(ctx, ipcServer, socksServer, execPath, libPath, injectCfg, logLevel == LogLevelDebug)
 	}
 
 	// Prepare child process
@@ -268,7 +275,12 @@ func main() {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.SysProcAttr = childSysProcAttr()
+	// When we own the terminal the child has to stay in our process group, or the
+	// kernel stops it as a background job as soon as it reads from the terminal.
+	ownsTerminal := isTerminalForeground()
+	if !ownsTerminal {
+		cmd.SysProcAttr = childSysProcAttr()
+	}
 
 	cmd.Env = buildChildEnv(os.Environ(), injectCfg, libPath, ipcServer.SocketPath(), socksServer.Port(), logLevel == LogLevelDebug, macOSGUICompat)
 	logger.Debugf("Child environment prepared with %s=%s", injectCfg.LibraryEnvVar, libPath)
@@ -282,10 +294,46 @@ func main() {
 	readySubID, readyCh := ipcServer.Subscribe()
 	defer ipcServer.Unsubscribe(readySubID)
 
+	// Handle signals. With a shared terminal, Ctrl-C and Ctrl-\ already reach the
+	// child directly and it decides what they mean. They are caught rather than
+	// ignored because ignored signals would stay ignored in the child.
+	sigChan := make(chan os.Signal, 1)
+	if ownsTerminal {
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT)
+		signal.Notify(sigChan, syscall.SIGTERM)
+	} else {
+		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	}
+
+	guard := &leakGuard{
+		tunnel:    tunnel,
+		socksPort: socksServer.Port(),
+		onListen: func(pid int, addr netip.AddrPort) {
+			ipcServer.dispatchMessage(IPCMessage{Type: "BIND", PID: pid, Port: int(addr.Port()), Addr: addr.String()})
+		},
+	}
+	if len(config.Interface.DNS) > 0 {
+		relay, err := NewDNSRelay(tunnel, config.Interface.DNS)
+		if err != nil {
+			logger.Errorf("Failed to start DNS relay: %v", err)
+			return 1
+		}
+		defer relay.Close()
+		guard.dnsPort = relay.Port()
+	} else {
+		logger.Infof("No DNS servers configured: names are resolved by the host, outside the tunnel")
+	}
+
 	// Start the child process
-	if err := cmd.Start(); err != nil {
+	guarded, unguardedReason, err := startGuarded(cmd, execPath, guard)
+	if err != nil {
 		logger.Errorf("Failed to start child process: %v", err)
-		os.Exit(1)
+		return 1
+	}
+	if !guarded && currentPlatformName() == "linux" {
+		logger.Warnf("Leak guard unavailable (%s): UDP, DNS, Go and static programs will BYPASS the tunnel", unguardedReason)
+	} else if guarded && !guard.canDup {
+		logger.Warnf("Leak guard is limited (pidfd_getfd denied): Go and static programs are blocked instead of tunneled, and DNS uses the host")
 	}
 
 	done := make(chan error, 1)
@@ -293,27 +341,26 @@ func main() {
 		done <- cmd.Wait()
 	}()
 
-	readyTimeout := initialHandshakeTimeout(currentPlatformName(), launchTarget)
-	readyMsg, err := waitForIPCMessage(readyCh, done, readyTimeout, "READY")
-	if err != nil {
-		cancel()
-		_ = socksServer.Close()
-		_ = ipcServer.Close()
-		_ = signalWrappedProcess(cmd, syscall.SIGKILL)
-		logger.Errorf("Injected library handshake failed: %v", err)
-		os.Exit(1)
+	// The guard covers programs the library cannot be injected into, so only an
+	// unguarded child has to prove that injection worked.
+	if !guarded {
+		readyTimeout := initialHandshakeTimeout(currentPlatformName(), launchTarget)
+		readyMsg, err := waitForIPCMessage(readyCh, done, readyTimeout, "READY")
+		if err != nil {
+			cancel()
+			_ = socksServer.Close()
+			_ = ipcServer.Close()
+			_ = signalWrappedProcess(cmd, syscall.SIGKILL)
+			logger.Errorf("Injected library handshake failed: %v", err)
+			return 1
+		}
+		logger.Infof("Interceptor handshake completed from pid %d", readyMsg.PID)
 	}
-
-	logger.Infof("Interceptor handshake completed from pid %d", readyMsg.PID)
-
-	// Handle signals
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
 	exitCode := waitForWrappedCommand(cmd, done, sigChan, func() {
 		cancel()
 		_ = socksServer.Close()
 		_ = ipcServer.Close()
 	}, 5*time.Second)
-	os.Exit(exitCode)
+	return exitCode
 }

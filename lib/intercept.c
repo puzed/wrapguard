@@ -12,7 +12,7 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <stdint.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <fcntl.h>
@@ -405,15 +405,16 @@ static int raw_close_call(int fd) {
 
 static int wait_for_socket(int sockfd, int for_write, int timeout_seconds) {
     for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(sockfd, &fds);
+        // poll(), not select(): descriptors at or above FD_SETSIZE overflow an fd_set.
+        struct pollfd pfd;
+        pfd.fd = sockfd;
+        pfd.events = for_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
 
-        struct timeval timeout;
-        timeout.tv_sec = timeout_seconds;
-        timeout.tv_usec = 0;
-
-        int result = select(sockfd + 1, for_write ? NULL : &fds, for_write ? &fds : NULL, NULL, &timeout);
+        int result = poll(&pfd, 1, timeout_seconds * 1000);
+        if (result == 0) {
+            errno = ETIMEDOUT;
+        }
         if (result >= 0) {
             return result;
         }
@@ -436,6 +437,9 @@ static int recv_exact_with_timeout(int sockfd, unsigned char *buf, size_t len, i
         if (chunk <= 0) {
             if (chunk < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
                 continue;
+            }
+            if (chunk == 0) {
+                errno = ECONNREFUSED;
             }
             return -1;
         }
@@ -477,12 +481,16 @@ static int is_loopback_connect(const struct sockaddr *addr) {
     if (addr->sa_family == AF_INET) {
         const struct sockaddr_in *in_addr = (const struct sockaddr_in *)addr;
         uint32_t ip = ntohl(in_addr->sin_addr.s_addr);
-        return (ip & 0xFF000000) == 0x7F000000;
+        // Connecting to 0.0.0.0 means "this host" on Linux and macOS.
+        return (ip & 0xFF000000) == 0x7F000000 || ip == INADDR_ANY;
     }
 
     if (addr->sa_family == AF_INET6) {
         const struct sockaddr_in6 *in6_addr = (const struct sockaddr_in6 *)addr;
-        return IN6_IS_ADDR_LOOPBACK(&in6_addr->sin6_addr);
+        if (IN6_IS_ADDR_V4MAPPED(&in6_addr->sin6_addr)) {
+            return in6_addr->sin6_addr.s6_addr[12] == 127;
+        }
+        return IN6_IS_ADDR_LOOPBACK(&in6_addr->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&in6_addr->sin6_addr);
     }
 
     return 0;
@@ -939,26 +947,80 @@ static ssize_t wrapguard_sendmsg_impl(int sockfd, const struct msghdr *msg, int 
 }
 #endif
 
-// SOCKS5 connection helper
+// Fill in the proxy address in the socket's own address family: an AF_INET6
+// socket cannot connect to an AF_INET address, only to its v4-mapped form.
+static socklen_t proxy_address(int sockfd, struct sockaddr_storage *out) {
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    memset(&local, 0, sizeof(local));
+    memset(out, 0, sizeof(*out));
+
+    if (getsockname(sockfd, (struct sockaddr *)&local, &local_len) == 0 && local.ss_family == AF_INET6) {
+        int off = 0;
+        setsockopt(sockfd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+        struct sockaddr_in6 *proxy6 = (struct sockaddr_in6 *)out;
+        proxy6->sin6_family = AF_INET6;
+        proxy6->sin6_port = htons(socks_port);
+        inet_pton(AF_INET6, "::ffff:127.0.0.1", &proxy6->sin6_addr);
+        return sizeof(*proxy6);
+    }
+
+    struct sockaddr_in *proxy4 = (struct sockaddr_in *)out;
+    proxy4->sin_family = AF_INET;
+    proxy4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    proxy4->sin_port = htons(socks_port);
+    return sizeof(*proxy4);
+}
+
+static int socks5_handshake(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+
+// Connect through the SOCKS5 proxy. On failure the socket is detached from the
+// proxy and errno never says "in progress": otherwise the application would
+// poll the still-open proxy connection and believe it had reached its target.
 static int socks5_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    (void)addrlen;
     int was_nonblocking = is_nonblocking_socket(sockfd);
 
+    errno = 0;
+    if (socks5_handshake(sockfd, addr, addrlen) != 0) {
+        int failure = errno;
+        if (failure == 0 || failure == EINPROGRESS || failure == EAGAIN || failure == EWOULDBLOCK) {
+            failure = ECONNREFUSED;
+        }
+        if (failure != EISCONN && failure != EALREADY) {
+            struct sockaddr unspec;
+            memset(&unspec, 0, sizeof(unspec));
+            unspec.sa_family = AF_UNSPEC;
+            raw_connect_call(sockfd, &unspec, sizeof(unspec));
+        }
+        errno = failure;
+        return -1;
+    }
+
+    if (was_nonblocking) {
+        if (debug_enabled()) {
+            log_debugf("Preserving non-blocking connect semantics after SOCKS5 handshake");
+        }
+        errno = EINPROGRESS;
+        return -1;
+    }
+
+    return 0;
+}
+
+// SOCKS5 connection helper
+static int socks5_handshake(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6) {
         errno = EAFNOSUPPORT;
         return -1;
     }
 
-    struct sockaddr_in socks_addr;
-    memset(&socks_addr, 0, sizeof(socks_addr));
-    socks_addr.sin_family = AF_INET;
-    socks_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socks_addr.sin_port = htons(socks_port);
-    
+    struct sockaddr_storage socks_addr;
+    socklen_t socks_addr_len = proxy_address(sockfd, &socks_addr);
+
     if (debug_enabled()) {
         log_debugf("Connecting to SOCKS5 proxy at 127.0.0.1:%d", socks_port);
     }
-    int connect_result = raw_connect_call(sockfd, (struct sockaddr *)&socks_addr, sizeof(socks_addr));
+    int connect_result = raw_connect_call(sockfd, (struct sockaddr *)&socks_addr, socks_addr_len);
     if (connect_result != 0 && errno != EINPROGRESS) {
         forget_virtual_peer(sockfd);
         log_errorf("Failed to connect to SOCKS5 proxy: %s", strerror(errno));
@@ -1107,15 +1169,6 @@ static int socks5_connect(int sockfd, const struct sockaddr *addr, socklen_t add
     }
 
     remember_virtual_peer(sockfd, addr, addrlen);
-
-    if (was_nonblocking) {
-        if (debug_enabled()) {
-            log_debugf("Preserving non-blocking connect semantics after SOCKS5 handshake");
-        }
-        errno = EINPROGRESS;
-        return -1;
-    }
-
     return 0;
 }
 
@@ -1248,7 +1301,9 @@ static int wrapguard_bind_impl(int sockfd, const struct sockaddr *addr, socklen_
         int sock_type = 0;
         socklen_t opt_len = sizeof(sock_type);
         if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &sock_type, &opt_len) == 0 && sock_type == SOCK_STREAM) {
-            send_ipc_message("BIND", sockfd, port, NULL);
+            char addr_str[INET6_ADDRSTRLEN + 32];
+            format_sockaddr(addr, addr_str, sizeof(addr_str));
+            send_ipc_message("BIND", sockfd, port, addr_str);
         }
     }
     

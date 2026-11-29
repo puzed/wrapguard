@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -69,7 +70,14 @@ func startIPCEventLogger(ctx context.Context, server *IPCServer, enabled bool) f
 	}
 }
 
-func waitForIPCMessage(msgCh <-chan IPCMessage, done <-chan error, timeout time.Duration, wantType string) (IPCMessage, error) {
+// exitMessageGrace is how long to wait for messages an exited child already
+// wrote: process exit can be noticed before its IPC traffic has been parsed.
+const exitMessageGrace = 500 * time.Millisecond
+
+// waitForIPCMessage waits for a message or for the child to exit. The child's
+// exit status is put back on done (which must be buffered) so that the caller
+// can still collect it.
+func waitForIPCMessage(msgCh <-chan IPCMessage, done chan error, timeout time.Duration, wantType string) (IPCMessage, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
@@ -83,6 +91,12 @@ func waitForIPCMessage(msgCh <-chan IPCMessage, done <-chan error, timeout time.
 				return msg, nil
 			}
 		case err := <-done:
+			select {
+			case done <- err:
+			default:
+			}
+			grace := time.NewTimer(exitMessageGrace)
+			defer grace.Stop()
 			for {
 				select {
 				case msg, ok := <-msgCh:
@@ -92,7 +106,7 @@ func waitForIPCMessage(msgCh <-chan IPCMessage, done <-chan error, timeout time.
 					if msg.Type == wantType {
 						return msg, nil
 					}
-				default:
+				case <-grace.C:
 					goto childExit
 				}
 			}
@@ -107,17 +121,25 @@ func waitForIPCMessage(msgCh <-chan IPCMessage, done <-chan error, timeout time.
 	}
 }
 
+func childExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		logger.Errorf("Child process error: %v", err)
+		return 1
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return exitErr.ExitCode()
+}
+
 func waitForWrappedCommand(cmd *exec.Cmd, done <-chan error, sigCh <-chan os.Signal, onTerminate func(), gracePeriod time.Duration) int {
 	select {
 	case err := <-done:
-		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				return exitErr.ExitCode()
-			}
-			logger.Errorf("Child process error: %v", err)
-			return 1
-		}
-		return 0
+		return childExitCode(err)
 	case sig := <-sigCh:
 		logger.Infof("Received signal %v, shutting down...", sig)
 		if onTerminate != nil {
@@ -327,10 +349,14 @@ func runSelfTest(ctx context.Context, ipcServer *IPCServer, socksServer *SOCKS5S
 }
 
 func runInternalSelfTestProbe(target string) int {
-	dialer := net.Dialer{Timeout: 2 * time.Second}
-	conn, err := dialer.Dial("tcp", target)
-	if err == nil {
-		_ = conn.Close()
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return 1
 	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil {
+		return 1
+	}
+	probeConnect(host, portNum)
 	return 0
 }
