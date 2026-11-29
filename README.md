@@ -218,8 +218,24 @@ PersistentKeepalive = 25
 3. **Virtual Network Stack**: Routes packets between intercepted connections and WireGuard tunnel
 4. **Userspace TUN/Netstack**: No kernel interface needed, packets are handled entirely in memory by the WireGuard userspace netstack
 
+### Leak Guard (Linux)
+
+On Linux `amd64` and `arm64`, wrapped programs also run under an unprivileged seccomp filter, so programs that bypass the injected library (Go, static binaries, libc's own resolver) cannot leave the tunnel by accident:
+
+- TCP is tunneled for every program, including statically linked ones.
+- UDP that belongs to the tunnel is refused, so HTTP/3 clients fall back to TCP. UDP outside a split tunnel's routes is untouched.
+- With `DNS =` in the config, lookups go to those servers through the tunnel. Without it, the host resolves names. musl and other resolvers that use unconnected UDP sockets are refused rather than leaked when `DNS =` is set.
+- If the config claims a default route, destinations it cannot carry (such as IPv6 with only `0.0.0.0/0`) fail instead of using the host network.
+- Wrapped programs run with `no_new_privs`, so `sudo` and other setuid programs do not work inside. 32-bit programs get no sockets.
+- Docker's default profile denies `pidfd_getfd`. There, Go and static programs are blocked instead of tunneled and DNS uses the host; run with `--cap-add=SYS_PTRACE` for full support. WrapGuard warns when the guard is limited or unavailable.
+
+The guard prevents accidental leaks. It is not a sandbox for hostile programs.
+
+Inbound connections reach ports bound to a wildcard address. Programs bound to loopback only are never exposed to the tunnel.
+
 ## Limitations
 
+- A non-blocking connect to an unreachable host can block its thread for up to 15 seconds before failing
 - Linux and macOS only (Windows is not supported)
 - macOS runtime support is experimental and should not be assumed for SIP-protected binaries, hardened-runtime apps, `open -a` launcher paths, or launch targets that cannot accept injected libraries
 - Routed TCP is the primary documented path today

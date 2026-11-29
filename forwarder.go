@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"strconv"
 	"sync"
 )
 
@@ -30,13 +32,20 @@ func (pf *PortForwarder) Run(ctx context.Context) {
 			pf.closeAllListeners()
 			return
 		case msg := <-pf.msgChan:
-			if msg.Type == "BIND" {
+			if msg.Type == "BIND" && !bindIsLoopbackOnly(msg.Addr) {
 				if err := pf.handleBind(msg.Port); err != nil {
 					logger.Errorf("Failed to handle bind for port %d: %v", msg.Port, err)
 				}
 			}
 		}
 	}
+}
+
+// bindIsLoopbackOnly reports whether an application deliberately bound to
+// loopback only, in which case VPN peers must not be able to reach it.
+func bindIsLoopbackOnly(addr string) bool {
+	parsed, err := netip.ParseAddrPort(addr)
+	return err == nil && parsed.Addr().Unmap().IsLoopback()
 }
 
 func (pf *PortForwarder) handleBind(port int) error {
@@ -48,28 +57,13 @@ func (pf *PortForwarder) handleBind(port int) error {
 		return nil // Already listening
 	}
 
-	// Create a listener on the WireGuard IP
-	// For now, listen on all interfaces since we don't have a proper WireGuard interface
-	// In a full implementation, this would listen specifically on the WireGuard IP
-	wgIP := pf.tunnel.ourIP.String()
-	listenAddr := fmt.Sprintf("%s:%d", wgIP, port)
-
-	logger.Debugf("Port forwarder: attempting to listen on %s", listenAddr)
-
-	// Try to listen on the WireGuard IP - this will likely fail without a real interface
-	// but it demonstrates the correct approach
-	listener, err := net.Listen("tcp", listenAddr)
+	// Listen inside the tunnel's network stack. This never touches host ports,
+	// so it cannot collide with the wrapped application's own listener.
+	listener, err := pf.tunnel.Listen("tcp", net.JoinHostPort("", strconv.Itoa(port)))
 	if err != nil {
-		// Fallback: listen on localhost for testing
-		logger.Debugf("Port forwarder: failed to listen on WireGuard IP (%v), falling back to localhost", err)
-		listener, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			return fmt.Errorf("failed to create port forwarder listener: %w", err)
-		}
-		logger.Infof("Port forwarder: listening on 127.0.0.1:%d (fallback)", port)
-	} else {
-		logger.Infof("Port forwarder: successfully listening on %s", listenAddr)
+		return fmt.Errorf("failed to listen on port %d inside the tunnel: %w", port, err)
 	}
+	logger.Infof("Port forwarder: accepting tunnel connections on port %d", port)
 
 	pf.listeners[port] = listener
 
@@ -96,7 +90,11 @@ func (pf *PortForwarder) handleConnection(wgConn net.Conn, port int) {
 	defer wgConn.Close()
 
 	// Connect to localhost port
-	localConn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	localConn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		// The application may listen on IPv6 only.
+		localConn, err = net.Dial("tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
+	}
 	if err != nil {
 		logger.Errorf("Failed to connect to localhost:%d: %v", port, err)
 		return

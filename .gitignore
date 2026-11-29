@@ -36,6 +36,8 @@ coverage.html
 debug
 
 # Temporary files
+wget-log*
+/index.html
 *.tmp
 *.temp
 /tmp/

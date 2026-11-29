@@ -11,6 +11,8 @@ func childSysProcAttr() *syscall.SysProcAttr {
 	return nil
 }
 
+func isTerminalForeground() bool { return false }
+
 func signalWrappedProcess(cmd *exec.Cmd, sig syscall.Signal) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil

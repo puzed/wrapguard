@@ -41,17 +41,12 @@ func buildSOCKS5Dial(tunnel *Tunnel, socksPort int, baseDial func(context.Contex
 			return baseDial(ctx, network, addr)
 		}
 
-		if tunnel != nil && tunnel.router != nil && ip != nil {
-			portNum, _ := strconv.Atoi(port)
-			peer, peerIdx := tunnel.router.FindPeerForDestination(ip, portNum, normalizeNetworkProtocol(network))
-			if peer != nil {
-				logger.Debugf("Routing %s through WireGuard tunnel via peer %d (endpoint: %s)", addr, peerIdx, peer.Endpoint)
-				return tunnel.DialWireGuard(ctx, network, host, port)
-			}
+		var conn net.Conn
+		if tunnel != nil {
+			conn, err = tunnel.DialRouted(ctx, network, host, port, baseDial)
+		} else {
+			conn, err = baseDial(ctx, network, addr)
 		}
-
-		logger.Debugf("Using normal dial for %s", addr)
-		conn, err := baseDial(ctx, network, addr)
 		if err != nil {
 			logger.Debugf("SOCKS5 dial failed for %s: %v", addr, err)
 		} else {

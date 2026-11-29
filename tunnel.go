@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -28,7 +29,13 @@ type Tunnel struct {
 	config   *WireGuardConfig // Keep config reference
 	dialFn   func(ctx context.Context, network, address string) (net.Conn, error)
 	listenFn func(*net.TCPAddr) (net.Listener, error)
+	peerDial map[int]dialFunc // peers that have a device of their own
+	closers  []func()
 }
+
+type dialFunc = func(ctx context.Context, network, address string) (net.Conn, error)
+
+var errOutsideTunnel = errors.New("destination is not carried by the tunnel and a full tunnel must not fall back to the host network")
 
 type TunnelConn struct {
 	localAddr  net.Addr
@@ -142,46 +149,158 @@ func NewTunnel(ctx context.Context, config *WireGuardConfig) (*Tunnel, error) {
 		return nil, fmt.Errorf("failed to parse interface DNS servers: %w", err)
 	}
 
-	tunDevice, tnet, err := netstack.CreateNetTUN([]netip.Addr{ourIP}, dnsServers, 1420)
+	prefixes, err := config.GetInterfacePrefixes()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create userspace netstack tunnel: %w", err)
+		return nil, fmt.Errorf("failed to parse interface addresses: %w", err)
+	}
+	ourIPs := make([]netip.Addr, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		ourIPs = append(ourIPs, prefix.Addr())
 	}
 
 	tunnel := &Tunnel{
-		tun:     tunDevice,
-		ourIP:   ourIP,
-		connMap: make(map[string]*TunnelConn),
-		config:  config,
-		router:  NewRoutingEngine(config),
-		dialFn:  tnet.DialContext,
-		listenFn: func(addr *net.TCPAddr) (net.Listener, error) {
-			return tnet.ListenTCP(addr)
-		},
+		ourIP:    ourIP,
+		connMap:  make(map[string]*TunnelConn),
+		config:   config,
+		router:   NewRoutingEngine(config),
+		peerDial: make(map[int]dialFunc),
 	}
 
-	// Create WireGuard device
-	logger := device.NewLogger(
-		device.LogLevelSilent,
-		fmt.Sprintf("[%s] ", "wg"),
-	)
+	var nets []*netstack.Net
+	for i, group := range groupPeersByDevice(config.Peers) {
+		groupConfig := &WireGuardConfig{Interface: config.Interface}
+		if i > 0 {
+			// Only one device can own the configured listen port.
+			groupConfig.Interface.ListenPort = 0
+		}
+		for _, peerIdx := range group {
+			groupConfig.Peers = append(groupConfig.Peers, config.Peers[peerIdx])
+		}
 
-	dev := device.NewDevice(tunDevice, conn.NewDefaultBind(), logger)
-
-	// Configure device
-	if err := configureDevice(dev, config); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("failed to configure device: %w", err)
+		dev, tnet, err := startDevice(groupConfig, ourIPs, dnsServers)
+		if err != nil {
+			tunnel.Close()
+			return nil, err
+		}
+		tunnel.closers = append(tunnel.closers, dev.Close)
+		nets = append(nets, tnet)
+		for _, peerIdx := range group {
+			tunnel.peerDial[peerIdx] = tnet.DialContext
+		}
+		if i == 0 {
+			tunnel.device = dev
+			tunnel.dialFn = tnet.DialContext
+		}
 	}
 
-	// Bring device up
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("failed to bring device up: %w", err)
+	tunnel.listenFn = func(addr *net.TCPAddr) (net.Listener, error) {
+		return listenOnAll(nets, addr)
 	}
-
-	tunnel.device = dev
 	return tunnel, nil
 }
+
+// groupPeersByDevice decides which peers share a WireGuard device.
+//
+// WireGuard picks a peer purely by destination address, so it cannot express
+// policies that send different ports of one network to different peers. Each
+// peer with routing policies therefore gets its own device, and WrapGuard picks
+// the device per connection. Peers without policies share the first device.
+func groupPeersByDevice(peers []PeerConfig) [][]int {
+	var shared []int
+	var groups [][]int
+	for i, peer := range peers {
+		if len(peer.RoutingPolicies) == 0 {
+			shared = append(shared, i)
+		} else {
+			groups = append(groups, []int{i})
+		}
+	}
+	if len(shared) > 0 {
+		groups = append([][]int{shared}, groups...)
+	}
+	return groups
+}
+
+func startDevice(config *WireGuardConfig, ourIPs, dnsServers []netip.Addr) (*device.Device, *netstack.Net, error) {
+	tunDevice, tnet, err := netstack.CreateNetTUN(ourIPs, dnsServers, 1420)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create userspace netstack tunnel: %w", err)
+	}
+
+	dev := device.NewDevice(tunDevice, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, "[wg] "))
+	if err := configureDevice(dev, config); err != nil {
+		dev.Close()
+		return nil, nil, fmt.Errorf("failed to configure device: %w", err)
+	}
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		return nil, nil, fmt.Errorf("failed to bring device up: %w", err)
+	}
+	return dev, tnet, nil
+}
+
+// listenOnAll accepts connections arriving through any of the devices.
+func listenOnAll(nets []*netstack.Net, addr *net.TCPAddr) (net.Listener, error) {
+	merged := &mergedListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+	for _, tnet := range nets {
+		listener, err := tnet.ListenTCP(addr)
+		if err != nil {
+			merged.Close()
+			return nil, err
+		}
+		merged.listeners = append(merged.listeners, listener)
+	}
+	if len(merged.listeners) == 1 {
+		return merged.listeners[0], nil
+	}
+	for _, listener := range merged.listeners {
+		go merged.acceptFrom(listener)
+	}
+	return merged, nil
+}
+
+type mergedListener struct {
+	listeners []net.Listener
+	conns     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (m *mergedListener) acceptFrom(listener net.Listener) {
+	for {
+		c, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case m.conns <- c:
+		case <-m.closed:
+			c.Close()
+			return
+		}
+	}
+}
+
+func (m *mergedListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-m.conns:
+		return c, nil
+	case <-m.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (m *mergedListener) Close() error {
+	m.closeOnce.Do(func() {
+		close(m.closed)
+		for _, listener := range m.listeners {
+			listener.Close()
+		}
+	})
+	return nil
+}
+
+func (m *mergedListener) Addr() net.Addr { return m.listeners[0].Addr() }
 
 func configureDevice(dev *device.Device, config *WireGuardConfig) error {
 	ipcConfig := fmt.Sprintf("private_key=%s\n", config.Interface.PrivateKey)
@@ -207,6 +326,11 @@ func configureDevice(dev *device.Device, config *WireGuardConfig) error {
 
 		for _, allowedIP := range peer.AllowedIPs {
 			ipcConfig += fmt.Sprintf("allowed_ip=%s\n", allowedIP)
+		}
+
+		// A policy can only carry traffic the device is willing to send.
+		for _, policy := range peer.RoutingPolicies {
+			ipcConfig += fmt.Sprintf("allowed_ip=%s\n", policy.DestinationCIDR)
 		}
 	}
 
@@ -341,15 +465,41 @@ func (t *Tunnel) DialWireGuard(ctx context.Context, network, host, port string) 
 	}
 
 	logger.Debugf("WireGuard tunnel: routing %s:%s through peer %d (endpoint: %s)", host, port, peerIdx, peer.Endpoint)
-	if t.dialFn == nil {
+	dial := t.peerDial[peerIdx]
+	if dial == nil {
+		dial = t.dialFn
+	}
+	if dial == nil {
 		return nil, fmt.Errorf("WireGuard tunnel dialer is not initialized")
 	}
 
-	address := net.JoinHostPort(host, port)
-	return t.dialFn(ctx, network, address)
+	return dial(ctx, network, net.JoinHostPort(host, port))
+}
+
+// DialRouted sends traffic the tunnel carries through the tunnel. Anything else
+// uses the host network, unless the tunnel claims the default route.
+func (t *Tunnel) DialRouted(ctx context.Context, network, host, port string, hostDial dialFunc) (net.Conn, error) {
+	ip := net.ParseIP(host)
+	if ip != nil && t.router != nil {
+		portNum, _ := strconv.Atoi(port)
+		if peer, _ := t.router.FindPeerForDestination(ip, portNum, normalizeNetworkProtocol(network)); peer != nil {
+			return t.DialWireGuard(ctx, network, host, port)
+		}
+		if t.router.IsFullTunnel() {
+			return nil, fmt.Errorf("%s: %w", net.JoinHostPort(host, port), errOutsideTunnel)
+		}
+	}
+	return hostDial(ctx, network, net.JoinHostPort(host, port))
 }
 
 func (t *Tunnel) Close() error {
+	if len(t.closers) > 0 {
+		for _, closeDevice := range t.closers {
+			closeDevice()
+		}
+		t.closers, t.device, t.tun = nil, nil, nil
+		return nil
+	}
 	if t.device != nil {
 		t.device.Close()
 		t.device = nil

@@ -1,0 +1,108 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static void show(int fd) {
+    char buf[64];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = 0;
+        printf("GOT %s\n", buf);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    if (!strcmp(argv[1], "resolve")) {
+        struct addrinfo hints, *res;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        int rc = getaddrinfo(argv[2], "80", &hints, &res);
+        if (rc) {
+            printf("ERR %s\n", gai_strerror(rc));
+            return 0;
+        }
+        char text[64];
+        inet_ntop(AF_INET, &((struct sockaddr_in *)res->ai_addr)->sin_addr, text, sizeof(text));
+        printf("ADDR %s\n", text);
+        return 0;
+    }
+    if (argc < 4) return 2;
+    int port = atoi(argv[3]);
+    if (!strcmp(argv[1], "v6")) {
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_port = htons(port);
+        inet_pton(AF_INET6, argv[2], &addr6.sin6_addr);
+        int s = socket(AF_INET6, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&addr6, sizeof(addr6))) {
+            printf("ERR %s\n", strerror(errno));
+            return 0;
+        }
+        show(s);
+        return 0;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, argv[2], &addr.sin_addr);
+    if (!strcmp(argv[1], "udp")) {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        struct iovec iov = {"leak", 4};
+        struct mmsghdr mm;
+        memset(&mm, 0, sizeof(mm));
+        mm.msg_hdr.msg_name = &addr;
+        mm.msg_hdr.msg_namelen = sizeof(addr);
+        mm.msg_hdr.msg_iov = &iov;
+        mm.msg_hdr.msg_iovlen = 1;
+        printf("SENDTO %zd\n", sendto(s, "leak", 4, 0, (struct sockaddr *)&addr, sizeof(addr)));
+        printf("SENDMSG %zd\n", sendmsg(s, &mm.msg_hdr, 0));
+        printf("SENDMMSG %d\n", sendmmsg(s, &mm, 1, 0));
+        int rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+        printf("CONNECT %d\n", rc);
+        if (rc == 0) send(s, "leak", 4, 0);
+        return 0;
+    }
+    if (!strcmp(argv[1], "bigfd")) {
+        struct rlimit limit = {4096, 4096};
+        setrlimit(RLIMIT_NOFILE, &limit);
+        for (int i = 0; i < 1100; i++) {
+            if (open("/dev/null", O_RDONLY) < 0) break;
+        }
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int nonblock = !strcmp(argv[1], "nonblock");
+    if (nonblock) fcntl(s, F_SETFL, O_NONBLOCK);
+    int rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+    if (nonblock) {
+        if (rc && errno == EINPROGRESS) {
+            struct pollfd pfd = {s, POLLOUT, 0};
+            poll(&pfd, 1, 2000);
+            int so_error = 0;
+            socklen_t len = sizeof(so_error);
+            getsockopt(s, SOL_SOCKET, SO_ERROR, &so_error, &len);
+            printf("PENDING so_error=%d writable=%d\n", so_error, (pfd.revents & POLLOUT) != 0);
+        } else {
+            printf("DONE r=%d %s\n", rc, strerror(errno));
+        }
+        return 0;
+    }
+    if (rc) {
+        printf("ERR %s\n", strerror(errno));
+        return 0;
+    }
+    show(s);
+    return 0;
+}
