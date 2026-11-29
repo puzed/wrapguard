@@ -142,6 +142,7 @@ func wrapCommand(ctx context.Context, t *testing.T, config string, args ...strin
 
 func runWrapped(t *testing.T, timeout time.Duration, config string, args ...string) (string, error) {
 	t.Helper()
+	e2eDir(t) // compile before the clock starts
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	out, err := wrapCommand(ctx, t, config, args...).CombinedOutput()
@@ -194,6 +195,7 @@ func TestRegressionE2EPropagatesExitCode(t *testing.T) {
 }
 
 func TestRegressionE2ERemovesIPCSocket(t *testing.T) {
+	e2eDir(t) // compile before the clock starts
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := wrapCommand(ctx, t, deadConfig(t, "0.0.0.0/0"), "sleep", "0.3")
@@ -208,6 +210,7 @@ func TestRegressionE2ERemovesIPCSocket(t *testing.T) {
 }
 
 func TestRegressionE2ESelfTest(t *testing.T) {
+	e2eDir(t) // compile before the clock starts
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, e2eTool(t, "wrapguard"), "--config="+deadConfig(t, "0.0.0.0/0"), "--self-test")
@@ -410,6 +413,7 @@ func openPTY(t *testing.T) (master, slave *os.File) {
 
 func TestRegressionE2EInteractiveChildOwnsTerminal(t *testing.T) {
 	master, slave := openPTY(t)
+	e2eDir(t) // compile before the clock starts
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	script := `trap 'echo INTERRUPTED' INT; echo READY; read x; echo "LINE=$x"; sleep 1; echo AFTER; read y; echo "LAST=$y"`
